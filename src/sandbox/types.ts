@@ -110,10 +110,12 @@ export type FlowStepAction =
   | 'convoy-move'   // 2–3 AMRs move in single-lane platoon/convoy along one route with safe spacing
   | 'pick-station'  // AMR-UR picks object from station onto AMR deck
   | 'transfer-amr'  // AMR-UR transfers object from itself to another AMR
+  | 'ur-load'       // Station UR picks object from station and loads onto AMR deck
   | 'ur-unload'     // Station UR picks object from AMR and places at station
   | 'ur-kit'        // Station UR picks ring/block parts from feed F into tray S1-S3 at A
-  | 'qc-inspect'    // Simulated vision camera verifies S1-S3 against Order A/B recipe
-  | 'wait';         // Robot / system pauses (e.g. sensor trigger / queue wait)
+  | 'sensor-check'  // Photo sensor / WISE verifies presence or condition (pass or hold)
+  | 'qc-inspect'    // Vision camera inspects work/tray (generic or kitting S1-S3)
+  | 'wait';         // Robot / system pauses (e.g. queue wait)
 
 export interface FlowStep {
   id: string;
@@ -124,13 +126,16 @@ export interface FlowStep {
   targetRobotId?: string; // Receiving AMR (for transfer-amr)
   convoyRobotIds?: string[]; // Ordered [lead, follower1, follower2?] for convoy-move
   convoySpacing?: number; // Safe distance in px between consecutive AMRs (default 24)
-  urId?: string; // Acting Station UR (for ur-unload / ur-kit)
+  urId?: string; // Acting Station UR (for ur-load / ur-unload / ur-kit)
   routeId?: string; // Route to follow (for move / convoy-move)
   reverseRoute?: boolean;
-  stationId?: string; // Target station (for pick-station / ur-unload / ur-kit tray station / qc-inspect)
+  stationId?: string; // Target/source station (for pick-station / ur-load / ur-unload / ur-kit / qc-inspect)
   feedStationId?: string; // Source feed station F (for ur-kit)
   objectId?: string; // Object/tray being moved/kitted/inspected
-  cameraAssetId?: string; // Camera inspecting the tray (for qc-inspect)
+  cameraAssetId?: string; // Camera inspecting the station/tray (for qc-inspect)
+  sensorAssetId?: string; // Photo sensor or WISE checking status (for sensor-check)
+  sensorPass?: boolean; // For sensor-check: true (default) = pass & continue, false = hold
+  qcPass?: boolean; // For generic qc-inspect (non-kitting): true (default) = pass, false = hold
   note?: string;
 }
 
@@ -170,6 +175,9 @@ export interface SimStationURState {
   status: string;
   holdingObjectId: string | null;
   holdingPartType?: KittingPartType | null;
+  outOfReach?: boolean;
+  outOfReachReason?: string;
+  outOfReachTarget?: { x: number; y: number };
 }
 
 export interface SimObjectState {
@@ -223,6 +231,15 @@ export interface SimConvoyVisual {
   spacing: number;
 }
 
+export interface SimAssetCheckVisual {
+  assetId: string;
+  kind: 'sensor' | 'camera';
+  status: 'checking' | 'pass' | 'hold';
+  label: string;
+  x: number;
+  y: number;
+}
+
 export interface SimulationFrame {
   mode: SimulationMode;
   time: number;
@@ -234,6 +251,7 @@ export interface SimulationFrame {
   objects: Record<string, SimObjectState>;
   kitting?: SimKittingState;
   activeConvoy?: SimConvoyVisual;
+  activeAssetCheck?: SimAssetCheckVisual;
 }
 
 export type SelectionTarget =

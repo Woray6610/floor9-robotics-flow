@@ -2,6 +2,7 @@ import { KittingOrder, KittingPartType, SandboxProject } from './types';
 
 export const MAP_WIDTH = 1024;
 export const MAP_HEIGHT = 490;
+export const FIXED_STATION_UR_REACH = 42;
 
 export const KITTING_RECIPES: Record<
   KittingOrder,

@@ -18,6 +18,7 @@ import {
   Route,
   Save,
   Share2,
+  SkipBack,
   Sparkles,
   Upload,
   Wifi,
@@ -72,6 +73,11 @@ export function App() {
   const [mode, setMode] = useState<SimulationMode>('modeA');
   const [activeTool, setActiveTool] = useState<EditorTool>('select');
   const [selection, setSelection] = useState<SelectionTarget>(null);
+  const [stepFocus, setStepFocus] = useState<{ stepId: string; target: SelectionTarget } | null>(null);
+  const handleCanvasSelection = (target: SelectionTarget) => {
+    setStepFocus(null);
+    setSelection(target);
+  };
   const [drawingPoints, setDrawingPoints] = useState<RoutePoint[]>([]);
 
   // View toggles
@@ -160,6 +166,7 @@ export function App() {
     setIsPlaying(false);
     setSimTime(0);
     setActiveWorkflowId(wf.id);
+    setStepFocus(null);
     setProject(wf.project);
     setSelection(null);
     if (wf.project.kitting?.enabled) {
@@ -454,6 +461,29 @@ export function App() {
     showToast('ลบรายการที่เลือกแล้ว');
   }, [selection, updateProject, showToast]);
 
+  // Keyboard Delete / Backspace shortcut for selected canvas item
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Delete' && e.key !== 'Backspace') return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+      if (selection && !isPlaying) {
+        e.preventDefault();
+        handleDeleteSelected();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [selection, isPlaying, handleDeleteSelected]);
+
   // Export / Import JSON
   const handleExportJson = () => {
     const blob = new Blob([JSON.stringify(project, null, 2)], { type: 'application/json' });
@@ -480,6 +510,7 @@ export function App() {
         if (normalized.kitting?.enabled) {
           setMode('modeA');
         }
+        setStepFocus(null);
         setProject(normalized);
         setSelection(null);
         showToast(`โหลดไฟล์ ${file.name} สำเร็จ`);
@@ -872,13 +903,15 @@ export function App() {
             isPlaying={isPlaying}
             activeTool={activeTool}
             selection={selection}
+            stepFocus={mode === 'modeA' ? stepFocus : null}
+            playSteps={mode === 'modeA'}
             drawingPoints={drawingPoints}
             showReachCircles={showReachCircles}
             showAssets={showAssets}
             showGrid={showGrid}
             remoteCursors={remoteCursors}
             onPointerBroadcast={broadcastPointer}
-            onSelect={setSelection}
+            onSelect={handleCanvasSelection}
             onPlaceItem={handlePlaceItem}
             onAddRoutePoint={handleAddRoutePoint}
             onFinishRoute={handleFinishRoute}
@@ -900,6 +933,19 @@ export function App() {
                 robots: p.robots.map((r) => (r.id === id ? { ...r, x, y } : r)),
               }))
             }
+            onRotateRobot={(id, angle) =>
+              updateProject((p) => ({
+                ...p,
+                robots: p.robots.map((r) => (r.id === id ? { ...r, angle } : r)),
+              }))
+            }
+            onRotateAsset={(id, angle) =>
+              updateProject((p) => ({
+                ...p,
+                assets: p.assets.map((a) => (a.id === id ? { ...a, angle } : a)),
+              }))
+            }
+            onDeleteSelected={handleDeleteSelected}
             onMoveUR={(id, x, y) =>
               updateProject((p) => ({
                 ...p,
@@ -1066,6 +1112,11 @@ export function App() {
           onSelect={setSelection}
           onUpdateProject={updateProject}
           onDeleteSelected={handleDeleteSelected}
+          onHighlightStepAsset={(stepId, target) => {
+            setIsPlaying(false);
+            setSelection(null);
+            setStepFocus({ stepId, target });
+          }}
           onChangeKittingOptions={handleChangeKittingOptions}
         />
       </div>
@@ -1086,11 +1137,23 @@ export function App() {
           </button>
           <button
             onClick={() => {
+              setIsPlaying(false);
+              setSimTime(0);
+              showToast('รีเซ็ตทุกอย่างกลับจุดเริ่มต้นแล้ว');
+            }}
+            className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 transition"
+            title="หยุดและรีเซ็ตทุกอย่างกลับจุดเริ่มต้น (0.0s)"
+          >
+            <SkipBack className="w-3.5 h-3.5" />
+            กลับจุดเริ่มต้น
+          </button>
+          <button
+            onClick={() => {
               setSimTime(0);
               setIsPlaying(true);
             }}
             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200"
-            title="เริ่มรอบใหม่จาก 0s"
+            title="เล่นรอบใหม่จาก 0s ทันที"
           >
             <RotateCcw className="w-4 h-4" />
           </button>
@@ -1116,7 +1179,7 @@ export function App() {
         {/* Scrubber & Active Step Info */}
         <div className="flex-1 flex flex-col gap-1 min-w-0">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="font-semibold text-sky-300 truncate">{sim.activeStepTitle}</span>
+            <span className="font-semibold text-sky-300 truncate">{sim.activeStepTitle.replace(/^\d+\.\s+/, '')}</span>
             <span className="font-mono text-slate-400 shrink-0 ml-2">
               {sim.time.toFixed(1)}s / {sim.totalDuration.toFixed(1)}s
             </span>

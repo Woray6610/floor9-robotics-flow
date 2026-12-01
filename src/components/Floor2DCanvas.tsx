@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { RotateCcw, RotateCw, Trash2 } from 'lucide-react';
 import { RemoteCursorState } from '../sandbox/cloudSync';
-import { MAP_HEIGHT, MAP_WIDTH } from '../sandbox/presets';
+import { FIXED_STATION_UR_REACH, MAP_HEIGHT, MAP_WIDTH } from '../sandbox/presets';
 import {
   EditorTool,
+  FlowStep,
   RoutePoint,
   SandboxProject,
   SelectionTarget,
@@ -15,6 +17,8 @@ interface Floor2DCanvasProps {
   isPlaying: boolean;
   activeTool: EditorTool;
   selection: SelectionTarget;
+  stepFocus: { stepId: string; target: SelectionTarget } | null;
+  playSteps: boolean;
   drawingPoints: RoutePoint[];
   showReachCircles: boolean;
   showAssets: boolean;
@@ -36,13 +40,72 @@ interface Floor2DCanvasProps {
   onMoveAsset: (id: string, x: number, y: number) => void;
   onMoveObject: (id: string, x: number, y: number) => void;
   onMoveRoutePoint: (routeId: string, pointIdx: number, x: number, y: number) => void;
+  onRotateRobot?: (id: string, angle: number) => void;
+  onRotateAsset?: (id: string, angle: number) => void;
+  onDeleteSelected?: () => void;
 }
 
 type DragState =
   | { kind: 'pan'; startClientX: number; startClientY: number; startPanX: number; startPanY: number }
   | { kind: 'station' | 'robot' | 'ur' | 'asset' | 'object'; id: string }
+  | { kind: 'rotate-robot' | 'rotate-asset'; id: string; cx: number; cy: number }
   | { kind: 'route-pt'; routeId: string; pointIdx: number }
   | null;
+
+function stepActors(step: FlowStep | undefined, project: SandboxProject): SelectionTarget[] {
+  if (!step) return [];
+  const robot = (id?: string): SelectionTarget => (id ? { type: 'robot', id } : null);
+  const ur = (id?: string): SelectionTarget => (id ? { type: 'ur', id } : null);
+  const station = (id?: string): SelectionTarget => (id ? { type: 'station', id } : null);
+  const asset = (id?: string): SelectionTarget => (id ? { type: 'asset', id } : null);
+  const obj = (id?: string): SelectionTarget => (id ? { type: 'object', id } : null);
+  const route = (id?: string): SelectionTarget => (id ? { type: 'route', id } : null);
+  switch (step.action) {
+    case 'move':
+      return [robot(step.robotId), route(step.routeId)];
+    case 'convoy-move': {
+      const ids = step.convoyRobotIds?.length
+        ? step.convoyRobotIds
+        : [step.robotId, step.targetRobotId];
+      return [...ids.map(robot), route(step.routeId)];
+    }
+    case 'ur-load':
+    case 'ur-unload':
+      return [ur(step.urId), robot(step.robotId), station(step.stationId), obj(step.objectId)];
+    case 'pick-station':
+      return [robot(step.robotId), station(step.stationId), obj(step.objectId)];
+    case 'transfer-amr':
+      return [robot(step.robotId), robot(step.targetRobotId), obj(step.objectId)];
+    case 'sensor-check':
+      return [asset(step.sensorAssetId), robot(step.robotId)];
+    case 'ur-kit': {
+      const id = step.urId || project.kitting?.urId;
+      return [ur(id), station(step.stationId || project.kitting?.trayStationId)];
+    }
+    case 'qc-inspect': {
+      const id = step.cameraAssetId || project.kitting?.cameraAssetId;
+      return [asset(id), station(step.stationId), obj(step.objectId)];
+    }
+    default:
+      return [robot(step.robotId)];
+  }
+}
+
+function FocusHalo({ x, y, radius }: { x: number; y: number; radius: number }) {
+  return (
+    <g pointerEvents="none" data-step-highlight="true">
+      {/* Expanding pulse glow ring */}
+      <circle cx={x} cy={y} r={radius + 2} fill="#22d3ee" fillOpacity={0.22}>
+        <animate attributeName="r" values={`${radius + 1};${radius + 6};${radius + 1}`} dur="1.6s" repeatCount="indefinite" />
+        <animate attributeName="fill-opacity" values="0.28;0.06;0.28" dur="1.6s" repeatCount="indefinite" />
+      </circle>
+      {/* Crisp neon halo border */}
+      <circle cx={x} cy={y} r={radius + 0.5} fill="none" stroke="#0f172a" strokeWidth={2.8} />
+      <circle cx={x} cy={y} r={radius + 0.5} fill="none" stroke="#38bdf8" strokeWidth={1.8} />
+      <circle cx={x} cy={y} r={radius + 2.2} fill="none" stroke="#67e8f9" strokeWidth={0.9} strokeOpacity={0.85} />
+    </g>
+  );
+}
 
 export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
   project,
@@ -50,6 +113,8 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
   isPlaying,
   activeTool,
   selection,
+  stepFocus,
+  playSteps,
   drawingPoints,
   showReachCircles,
   showAssets,
@@ -66,7 +131,27 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
   onMoveAsset,
   onMoveObject,
   onMoveRoutePoint,
+  onRotateRobot,
+  onRotateAsset,
+  onDeleteSelected,
 }) => {
+  const editedStep = stepFocus ? project.steps.find((step) => step.id === stepFocus.stepId) : undefined;
+  const showPlayback = isPlaying || (sim.time > 0 && !selection && !editedStep);
+  const activeStep = playSteps && showPlayback ? project.steps[sim.activeStepIndex] : undefined;
+  const focusedRoute: SelectionTarget =
+    editedStep && (editedStep.action === 'move' || editedStep.action === 'convoy-move') && editedStep.routeId
+      ? { type: 'route', id: editedStep.routeId }
+      : null;
+  const highlights = activeStep
+    ? stepActors(activeStep, project)
+    : [selection, ...(editedStep
+      ? (stepFocus?.target ? [stepFocus.target, focusedRoute] : stepActors(editedStep, project))
+      : [])];
+  const activeRouteId = activeStep && (activeStep.action === 'move' || activeStep.action === 'convoy-move')
+    ? activeStep.routeId
+    : undefined;
+  const highlighted = (type: NonNullable<SelectionTarget>['type'], id: string) =>
+    highlights.some((entry) => entry?.type === type && entry.id === id);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [zoom, setZoom] = useState<number>(1.35);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: -240, y: -55 });
@@ -208,6 +293,14 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
     } else if (drag.kind === 'object') {
       onMoveObject(drag.id, pt.x, pt.y);
       onPointerBroadcast?.(pt.x, pt.y, { kind: 'object', id: drag.id, x: pt.x, y: pt.y });
+    } else if (drag.kind === 'rotate-robot') {
+      const rawAngle = Math.atan2(pt.y - drag.cy, pt.x - drag.cx);
+      const snapped = Math.round((rawAngle * 180) / Math.PI / 15) * 15 * (Math.PI / 180);
+      onRotateRobot?.(drag.id, snapped);
+    } else if (drag.kind === 'rotate-asset') {
+      const rawAngle = Math.atan2(pt.y - drag.cy, pt.x - drag.cx);
+      const snapped = Math.round((rawAngle * 180) / Math.PI / 15) * 15 * (Math.PI / 180);
+      onRotateAsset?.(drag.id, snapped);
     } else if (drag.kind === 'route-pt') {
       onMoveRoutePoint(drag.routeId, drag.pointIdx, pt.x, pt.y);
       onPointerBroadcast?.(pt.x, pt.y, {
@@ -447,6 +540,12 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
                     onSelect({ type: 'route', id: rt.id });
                   }}
                 />
+                {(activeRouteId === rt.id || highlighted('route', rt.id)) && (
+                  <g pointerEvents="none">
+                    <path d={d} fill="none" stroke="#22d3ee" strokeWidth={7} strokeLinecap="round" strokeLinejoin="round" opacity={0.28} />
+                    <path d={d} fill="none" stroke="#67e8f9" strokeWidth={3.2} strokeLinecap="round" strokeLinejoin="round" opacity={0.85} />
+                  </g>
+                )}
                 {/* Visible dashed flow path */}
                 <path
                   d={d}
@@ -510,8 +609,8 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
           )}
 
           {/* ================= 2. IIoT ASSETS LAYER (Compact Micro Markers) ================= */}
-          {showAssets &&
-            project.assets.map((asset) => {
+          {project.assets.map((asset) => {
+              if (!showAssets && !highlighted('asset', asset.id)) return null;
               const isSel = selection?.type === 'asset' && selection.id === asset.id;
               const fovRange = asset.fovRange ?? 45;
               const fovHalfRad = (((asset.fovDeg ?? 60) / 2) * Math.PI) / 180;
@@ -527,6 +626,7 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
                   onPointerDown={(e) => startEntityDrag(e, 'asset', asset.id)}
                 >
                   <title>{asset.name}</title>
+                  {highlighted('asset', asset.id) && <FocusHalo x={asset.x} y={asset.y} radius={9} />}
                   {asset.kind === 'camera' && (
                     <polygon
                       points={`${asset.x},${asset.y} ${x1},${y1} ${x2},${y2}`}
@@ -538,6 +638,24 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
                       pointerEvents="none"
                     />
                   )}
+                  {/* On-map draggable circular rotation knob for selected camera */}
+                  {asset.kind === 'camera' && isSel && !isPlaying && activeTool === 'select' && (() => {
+                    const hx = asset.x + Math.cos(asset.angle) * 18;
+                    const hy = asset.y + Math.sin(asset.angle) * 18;
+                    return (
+                      <g
+                        className="cursor-grab"
+                        onPointerDown={(e) => {
+                          e.stopPropagation();
+                          setDrag({ kind: 'rotate-asset', id: asset.id, cx: asset.x, cy: asset.y });
+                        }}
+                      >
+                        <line x1={asset.x} y1={asset.y} x2={hx} y2={hy} stroke="#38bdf8" strokeWidth={1.1} strokeDasharray="2 1.5" />
+                        <circle cx={hx} cy={hy} r={4.2} fill="#0284c7" stroke="#ffffff" strokeWidth={1.1} />
+                        <text x={hx} y={hy + 1.6} textAnchor="middle" fontSize={4.8} fontWeight="800" fill="#ffffff" pointerEvents="none">↻</text>
+                      </g>
+                    );
+                  })()}
                   <circle
                     cx={asset.x}
                     cy={asset.y}
@@ -596,6 +714,7 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
                 onPointerDown={(e) => startEntityDrag(e, 'station', st.id)}
               >
                 <title>{`${st.code} — ${st.name}`}</title>
+                {highlighted('station', st.id) && <FocusHalo x={0} y={0} radius={13} />}
                 {/* Selection ring */}
                 {isSel && (
                   <circle
@@ -669,26 +788,67 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
             const endY = rtState?.armEndY ?? ur.y - 5;
             const isHolding = Boolean(rtState?.holdingObjectId || rtState?.holdingPartType);
 
+            // Live out-of-reach check both during playback AND when focusing a ur-load / ur-unload step
+            let outOfReach = Boolean(rtState?.outOfReach);
+            let badTarget = rtState?.outOfReachTarget;
+            if (!outOfReach && editedStep && editedStep.urId === ur.id && (editedStep.action === 'ur-load' || editedStep.action === 'ur-unload')) {
+              const rMeta = project.robots.find((r) => r.id === editedStep.robotId);
+              const oMeta = project.objects.find((o) => o.id === editedStep.objectId);
+              const sMeta = project.stations.find((s) => s.id === editedStep.stationId);
+              const pickPt = editedStep.action === 'ur-load'
+                ? (oMeta ? (oMeta.initialStationId ? project.stations.find((s) => s.id === oMeta.initialStationId) ?? oMeta : oMeta) : sMeta)
+                : rMeta;
+              const dropPt = editedStep.action === 'ur-load' ? rMeta : sMeta;
+              if (pickPt && Math.hypot(pickPt.x - ur.x, pickPt.y - ur.y) > FIXED_STATION_UR_REACH) {
+                outOfReach = true;
+                badTarget = { x: pickPt.x, y: pickPt.y };
+              } else if (dropPt && Math.hypot(dropPt.x - ur.x, dropPt.y - ur.y) > FIXED_STATION_UR_REACH) {
+                outOfReach = true;
+                badTarget = { x: dropPt.x, y: dropPt.y };
+              }
+            }
+
             return (
               <g
                 key={ur.id}
                 className={activeTool === 'select' && !isPlaying ? 'cursor-move' : 'cursor-pointer'}
                 onPointerDown={(e) => startEntityDrag(e, 'ur', ur.id)}
               >
-                <title>{`${ur.name} (UR ตั้งโต๊ะ)`}</title>
-                {/* Reach Radius Circle */}
-                {(showReachCircles || isSel) && (
+                <title>{`${ur.name} (UR ตั้งโต๊ะ · ระยะยืดคงที่ ${FIXED_STATION_UR_REACH} px)`}</title>
+                {highlighted('ur', ur.id) && <FocusHalo x={ur.x} y={ur.y} radius={11} />}
+                {/* Fixed Max Reach Radius Circle (turns red when out of reach!) */}
+                {(showReachCircles || isSel || outOfReach || highlighted('ur', ur.id)) && (
                   <circle
                     cx={ur.x}
                     cy={ur.y}
-                    r={ur.reach}
-                    fill={ur.color}
-                    fillOpacity={0.06}
-                    stroke={ur.color}
-                    strokeWidth={0.8}
+                    r={FIXED_STATION_UR_REACH}
+                    fill={outOfReach ? '#ef4444' : ur.color}
+                    fillOpacity={outOfReach ? 0.1 : 0.06}
+                    stroke={outOfReach ? '#ef4444' : ur.color}
+                    strokeWidth={outOfReach ? 1.3 : 0.8}
                     strokeDasharray="3 3"
                     pointerEvents="none"
                   />
+                )}
+                {/* Red dashed warning line & badge when out of reach */}
+                {outOfReach && badTarget && (
+                  <g pointerEvents="none">
+                    <line
+                      x1={ur.x}
+                      y1={ur.y}
+                      x2={badTarget.x}
+                      y2={badTarget.y}
+                      stroke="#ef4444"
+                      strokeWidth={1.3}
+                      strokeDasharray="3 2"
+                    />
+                    <g transform={`translate(${ur.x}, ${ur.y - 14})`}>
+                      <rect x={-21} y={-4.5} width={42} height={8.5} rx={3} fill="#dc2626" stroke="#ffffff" strokeWidth={0.7} />
+                      <text y={1.3} textAnchor="middle" fontSize={4.8} fontWeight="800" fill="#ffffff">
+                        ⚠ ยืดไม่ถึง!
+                      </text>
+                    </g>
+                  </g>
                 )}
                 {/* Compact Table Pedestal Base */}
                 <rect
@@ -698,11 +858,11 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
                   height={12}
                   rx={2}
                   fill="#334155"
-                  stroke={isSel ? '#0f172a' : ur.color}
-                  strokeWidth={isSel ? 1.8 : 1.2}
+                  stroke={outOfReach ? '#ef4444' : isSel ? '#0f172a' : ur.color}
+                  strokeWidth={outOfReach || isSel ? 1.8 : 1.2}
                 />
                 {/* Articulated 2D UR Arm */}
-                {renderURArm2D(ur.x, ur.y, endX, endY, ur.color, isHolding)}
+                {renderURArm2D(ur.x, ur.y, endX, endY, outOfReach ? '#ef4444' : ur.color, isHolding)}
                 {/* Compact Tag */}
                 <text
                   x={ur.x}
@@ -710,7 +870,7 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
                   textAnchor="middle"
                   fontSize={5.2}
                   fontWeight="700"
-                  fill="#1d4ed8"
+                  fill={outOfReach ? '#dc2626' : '#1d4ed8'}
                   stroke="#ffffff"
                   strokeWidth={2}
                   paintOrder="stroke"
@@ -804,6 +964,25 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
               >
                 <title>{`${robot.name}${hasUR ? ' (AMR+UR)' : ' (AMR)'}`}</title>
                 {/* Mobile UR Reach Radius */}
+                {highlighted('robot', robot.id) && <FocusHalo x={rx} y={ry} radius={13} />}
+                {/* On-map draggable circular rotation knob for selected AMR/MR */}
+                {isSel && !isPlaying && activeTool === 'select' && (() => {
+                  const hx = rx + Math.cos(angle) * 20;
+                  const hy = ry + Math.sin(angle) * 20;
+                  return (
+                    <g
+                      className="cursor-grab"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        setDrag({ kind: 'rotate-robot', id: robot.id, cx: rx, cy: ry });
+                      }}
+                    >
+                      <line x1={rx} y1={ry} x2={hx} y2={hy} stroke="#38bdf8" strokeWidth={1.2} strokeDasharray="2 1.5" />
+                      <circle cx={hx} cy={hy} r={4.4} fill="#0284c7" stroke="#ffffff" strokeWidth={1.1} />
+                      <text x={hx} y={hy + 1.6} textAnchor="middle" fontSize={5} fontWeight="800" fill="#ffffff" pointerEvents="none">↻</text>
+                    </g>
+                  );
+                })()}
                 {hasUR && (showReachCircles || isSel) && (
                   <circle
                     cx={rx}
@@ -914,6 +1093,7 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
               >
                 <title>{`${obj.name} (${oState?.holderLabel ?? ''})`}</title>
 
+                {highlighted('object', obj.id) && <FocusHalo x={0} y={0} radius={11} />}
                 {isTray ? (
                   <>
                     {/* Kitting Tray S1-S3 visual (carries placed rings & blocks cleanly!) */}
@@ -1078,6 +1258,48 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
               </g>
             );
           })}
+
+          {/* ================= 6B. ACTIVE SENSOR / CAMERA CHECK STATUS ================= */}
+          {sim.activeAssetCheck && (() => {
+            const chk = sim.activeAssetCheck;
+            const color =
+              chk.status === 'pass'
+                ? '#16a34a'
+                : chk.status === 'hold'
+                ? '#dc2626'
+                : '#0284c7';
+            const pillW = Math.max(40, chk.label.length * 3.1 + 10);
+            return (
+              <g transform={`translate(${chk.x}, ${chk.y})`} pointerEvents="none">
+                <circle r={10} fill="none" stroke={color} strokeWidth={1.6} strokeDasharray={chk.status === 'checking' ? '3 2' : undefined}>
+                  {chk.status === 'checking' && (
+                    <animate attributeName="r" values="8;14;8" dur="1.1s" repeatCount="indefinite" />
+                  )}
+                </circle>
+                <g transform="translate(0, -14)">
+                  <rect
+                    x={-pillW / 2}
+                    y={-4.8}
+                    width={pillW}
+                    height={9}
+                    rx={3}
+                    fill={color}
+                    stroke="#ffffff"
+                    strokeWidth={0.7}
+                  />
+                  <text
+                    y={1.2}
+                    textAnchor="middle"
+                    fontSize={4.8}
+                    fontWeight="800"
+                    fill="#ffffff"
+                  >
+                    {chk.label}
+                  </text>
+                </g>
+              </g>
+            );
+          })()}
 
           {/* ================= 7. KITTING PARTS AT FEED STATION (F) & HELD BY UR-A ================= */}
           {sim.kitting?.enabled &&
@@ -1254,6 +1476,67 @@ export const Floor2DCanvas: React.FC<Floor2DCanvasProps> = ({
           )}
         </div>
       )}
+
+      {/* On-Map Quick Rotate & Delete Bar (Bottom-Right when an item is selected) */}
+      {selection && !isPlaying && (() => {
+        const selRobot = selection.type === 'robot' ? project.robots.find((r) => r.id === selection.id) : undefined;
+        const selCam =
+          selection.type === 'asset'
+            ? project.assets.find((a) => a.id === selection.id && a.kind === 'camera')
+            : undefined;
+        const rotatable = selRobot ?? selCam;
+        const currentDeg = rotatable ? Math.round((rotatable.angle * 180) / Math.PI) : 0;
+        const stepRotate = (deltaDeg: number) => {
+          if (!rotatable) return;
+          const nextRad = rotatable.angle + (deltaDeg * Math.PI) / 180;
+          if (selRobot) onRotateRobot?.(selRobot.id, nextRad);
+          if (selCam) onRotateAsset?.(selCam.id, nextRad);
+        };
+        return (
+          <div className="absolute bottom-3 right-3 flex items-center gap-1.5 bg-slate-900/95 text-slate-100 px-2.5 py-1.5 rounded-full border border-sky-500/60 shadow-xl text-xs">
+            {rotatable && (
+              <>
+                <span className="text-[11px] font-semibold text-sky-300 pl-1 pr-0.5">
+                  {rotatable.name} ({currentDeg}°)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => stepRotate(-45)}
+                  className="w-7 h-7 rounded-full bg-slate-800 hover:bg-sky-600 text-slate-100 flex items-center justify-center transition"
+                  title="หมุนซ้าย 45°"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepRotate(180)}
+                  className="px-2 h-7 rounded-full bg-slate-800 hover:bg-sky-600 text-slate-100 font-bold text-[11px] transition"
+                  title="กลับหัว 180°"
+                >
+                  180°
+                </button>
+                <button
+                  type="button"
+                  onClick={() => stepRotate(45)}
+                  className="w-7 h-7 rounded-full bg-slate-800 hover:bg-sky-600 text-slate-100 flex items-center justify-center transition"
+                  title="หมุนขวา 45°"
+                >
+                  <RotateCw className="w-3.5 h-3.5" />
+                </button>
+                <div className="w-px h-4 bg-slate-700 mx-0.5" />
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => onDeleteSelected?.()}
+              className="flex items-center gap-1 px-2.5 h-7 rounded-full bg-rose-950/90 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-700/70 text-[11px] font-semibold transition"
+              title="ลบรายการที่เลือก (หรือกดปุ่ม Delete บนคีย์บอร์ด)"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> ลบ (Del)
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Compact Legend (Bottom-Left of Canvas) */}
       <div className="absolute bottom-3 left-3 bg-slate-900/90 text-slate-200 px-3 py-1.5 rounded-lg border border-slate-700 text-[11px] flex flex-wrap items-center gap-3 shadow-lg pointer-events-none">

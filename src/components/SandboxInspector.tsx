@@ -5,12 +5,13 @@ import {
   Bot,
   Box,
   Cpu,
+  GripVertical,
   MapPin,
   Plus,
   Route,
   Trash2,
 } from 'lucide-react';
-import { KITTING_RECIPES } from '../sandbox/presets';
+import { FIXED_STATION_UR_REACH, KITTING_RECIPES } from '../sandbox/presets';
 import {
   FlowStep,
   FlowStepAction,
@@ -30,20 +31,55 @@ interface SandboxInspectorProps {
   onSelect: (target: SelectionTarget) => void;
   onUpdateProject: (updater: (prev: SandboxProject) => SandboxProject) => void;
   onDeleteSelected: () => void;
+  onHighlightStepAsset: (stepId: string, target: SelectionTarget) => void;
   onChangeKittingOptions?: (patch: { order?: KittingOrder; fault?: KittingFault }) => void;
 }
 
-const ACTION_LABELS: Record<FlowStepAction, string> = {
-  move: 'AMR วิ่งตามเส้นทาง',
-  'convoy-move': 'AMR เดินขบวนแถวตอนเรียง 1 (Convoy)',
-  'pick-station': 'AMR+UR คีบ Object จากสถานีขึ้นรถ',
-  'transfer-amr': 'AMR+UR ส่งต่อ Object ให้ AMR อีกคัน',
-  'ur-unload': 'UR ตั้งโต๊ะ ยก Object จาก AMR ลงสถานี',
-  'ur-kit': 'UR ตั้งโต๊ะ จัดชิ้นส่วน F → ถาด A (S1–S3)',
-  'qc-inspect': 'กล้องตรวจ QC จำลอง S1–S3',
-  wait: 'รอสัญญาณ / รอคิว (Wait)',
-};
+const ACTION_GROUPS: { title: string; actions: [FlowStepAction, string][] }[] = [
+  {
+    title: 'รถ AMR (เคลื่อนที่)',
+    actions: [
+      ['move', 'รถ AMR วิ่งตามเส้นทาง'],
+      ['convoy-move', 'รถ AMR เดินขบวนตามกัน'],
+    ],
+  },
+  {
+    title: 'แขนกล UR (หยิบ / วาง / ส่งของ)',
+    actions: [
+      ['ur-load', 'UR ตั้งโต๊ะ หยิบจากสถานีวางขึ้นรถ AMR'],
+      ['ur-unload', 'UR ตั้งโต๊ะ ยกจากรถ AMR ลงสถานี'],
+      ['pick-station', 'AMR+UR หยิบจากสถานีขึ้นรถตัวเอง'],
+      ['transfer-amr', 'AMR+UR ส่งของให้รถ AMR อีกคัน'],
+    ],
+  },
+  {
+    title: 'เซนเซอร์ & กล้อง (ตรวจจับ / ยืนยัน)',
+    actions: [
+      ['sensor-check', 'เซนเซอร์ตรวจจับ / ยืนยันสถานะ'],
+      ['qc-inspect', 'กล้องตรวจงาน / QC'],
+    ],
+  },
+  {
+    title: 'หยุดรอ / เฉพาะผัง',
+    actions: [
+      ['wait', 'จอดรอ / รอคิวตามเวลา'],
+      ['ur-kit', 'UR ตั้งโต๊ะ จัดชิ้นส่วนลงถาด (ผัง Kitting)'],
+    ],
+  },
+];
 
+type StepField = 'robotId' | 'targetRobotId' | 'urId' | 'cameraAssetId' | 'sensorAssetId' | 'stationId' | 'objectId' | 'routeId';
+type EntityType = NonNullable<SelectionTarget>['type'];
+const FIELD_TYPE: Record<StepField, EntityType> = {
+  robotId: 'robot',
+  targetRobotId: 'robot',
+  urId: 'ur',
+  cameraAssetId: 'asset',
+  sensorAssetId: 'asset',
+  stationId: 'station',
+  objectId: 'object',
+  routeId: 'route',
+};
 export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
   project,
   sim,
@@ -52,9 +88,32 @@ export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
   onSelect,
   onUpdateProject,
   onDeleteSelected,
+  onHighlightStepAsset,
   onChangeKittingOptions,
 }) => {
   const [tab, setTab] = useState<'inspector' | 'flow' | 'routes'>('flow');
+
+  const flowPanel = React.useRef<HTMLDivElement | null>(null);
+  const stepDrag = React.useRef<{ id: string; pointer: number; startY: number; y: number; x: number; frame: number | null } | null>(null);
+  const [draggingStepId, setDraggingStepId] = useState<string | null>(null);
+  const [dropPosition, setDropPosition] = useState<{ id: string; after: boolean } | null>(null);
+  const [justAddedStepId, setJustAddedStepId] = useState<string | null>(null);
+
+  React.useEffect(() => () => {
+    if (stepDrag.current?.frame != null) cancelAnimationFrame(stepDrag.current.frame);
+  }, []);
+
+  React.useEffect(() => {
+    if (!justAddedStepId) return;
+    requestAnimationFrame(() => {
+      const card = flowPanel.current?.querySelector<HTMLElement>(`[data-flow-step="${justAddedStepId}"]`);
+      card?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+    const timer = window.setTimeout(() => {
+      setJustAddedStepId((prev) => (prev === justAddedStepId ? null : prev));
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [justAddedStepId]);
 
   // Auto-switch to inspector when user clicks something on the canvas
   React.useEffect(() => {
@@ -66,7 +125,7 @@ export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
     const firstRoute = project.routes[0]?.id;
     const newStep: FlowStep = {
       id: `step-${Date.now()}`,
-      title: `${project.steps.length + 1}. ขั้นตอนใหม่`,
+      title: 'ขั้นตอนใหม่',
       action: 'move',
       duration: 5,
       robotId: firstRobot,
@@ -74,6 +133,8 @@ export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
       reverseRoute: false,
     };
     onUpdateProject((prev) => ({ ...prev, steps: [...prev.steps, newStep] }));
+    setJustAddedStepId(newStep.id);
+    onHighlightStepAsset(newStep.id, null);
   };
 
   const updateStep = (stepId: string, patch: Partial<FlowStep>) => {
@@ -90,15 +151,353 @@ export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
     }));
   };
 
-  const moveStepOrder = (idx: number, delta: number) => {
-    const target = idx + delta;
-    if (target < 0 || target >= project.steps.length) return;
+  const reorderStep = (sourceId: string, targetId: string, after: boolean) => {
+    if (sourceId === targetId) return;
     onUpdateProject((prev) => {
-      const copy = [...prev.steps];
-      const [item] = copy.splice(idx, 1);
-      copy.splice(target, 0, item);
-      return { ...prev, steps: copy };
+      const source = prev.steps.find((step) => step.id === sourceId);
+      const remaining = prev.steps.filter((step) => step.id !== sourceId);
+      const targetIndex = remaining.findIndex((step) => step.id === targetId);
+      if (!source || targetIndex === -1) return prev;
+      remaining.splice(targetIndex + Number(after), 0, source);
+      return { ...prev, steps: remaining };
     });
+  };
+
+  const dropAt = (x: number, y: number, sourceId: string) => {
+    const card = document.elementFromPoint(x, y)?.closest<HTMLElement>('[data-flow-step]');
+    const id = card?.dataset.flowStep;
+    if (!card || !id || id === sourceId) return null;
+    const bounds = card.getBoundingClientRect();
+    return { id, after: y >= bounds.top + bounds.height / 2 };
+  };
+
+  const trackStepDrag = () => {
+    const drag = stepDrag.current;
+    const panel = flowPanel.current;
+    if (!drag || !panel) return;
+    const { top, bottom, left, right } = panel.getBoundingClientRect();
+    if (drag.x >= left && drag.x <= right) {
+      if (drag.y < top + 36 && drag.y >= top - 20) panel.scrollTop -= 15;
+      if (drag.y > bottom - 36 && drag.y <= bottom + 20) panel.scrollTop += 15;
+    }
+    const target = dropAt(drag.x, drag.y, drag.id);
+    setDropPosition((previous) => previous?.id === target?.id && previous?.after === target?.after ? previous : target);
+    drag.frame = requestAnimationFrame(trackStepDrag);
+  };
+
+  const finishStepDrag = (event: React.PointerEvent<HTMLElement>, dropped: boolean) => {
+    const drag = stepDrag.current;
+    if (!drag || drag.pointer !== event.pointerId) return;
+    if (drag.frame !== null) {
+      cancelAnimationFrame(drag.frame);
+    }
+    if (dropped && (drag.frame !== null || Math.abs(event.clientY - drag.startY) > 5)) {
+      const target = dropAt(event.clientX, event.clientY, drag.id);
+      if (target) reorderStep(drag.id, target.id, target.after);
+    }
+    stepDrag.current = null;
+    setDraggingStepId(null);
+    setDropPosition(null);
+  };
+
+  const renderStepFields = (step: FlowStep) => {
+    const robots = project.robots;
+    const mobileArms = robots.filter((robot) => robot.kind === 'amr-ur');
+    const stations = project.stations.map((station) => {
+      const codeLabel = `สถานี ${station.code}`;
+      const trimmed = station.name.trim();
+      const label =
+        trimmed && trimmed !== codeLabel && trimmed !== station.code
+          ? `${codeLabel} · ${trimmed}`
+          : codeLabel;
+      return { id: station.id, name: label };
+    });
+    const cameras = project.assets.filter((asset) => asset.kind === 'camera');
+    const sensors = project.assets.filter((asset) => asset.kind === 'sensor' || asset.kind === 'wise');
+    const kitting = project.kitting?.enabled ? project.kitting : undefined;
+    const configuredTray = project.objects.find((object) => object.id === kitting?.trayObjectId);
+    const configuredFeed = stations.find((station) => station.id === kitting?.feedStationId);
+    const configuredStation = stations.find((station) => station.id === kitting?.trayStationId);
+    const choose = (
+      field: StepField, label: string, options: { id: string; name: string }[], fallback?: string
+    ) => {
+      const value = step[field] || fallback || '';
+      return (
+        <label className="flex min-w-0 flex-col gap-1 text-[11px] text-slate-300">
+          {label}
+          <select
+            value={value}
+            onFocus={() => onHighlightStepAsset(step.id, value ? { type: FIELD_TYPE[field], id: value } : null)}
+            onChange={(event) => {
+              const id = event.target.value;
+              const patch: Partial<FlowStep> = { [field]: id };
+              if (step.action === 'transfer-amr' && field === 'robotId' && step.targetRobotId === id) {
+                patch.targetRobotId = '';
+              }
+              updateStep(step.id, patch);
+              onHighlightStepAsset(step.id, id ? { type: FIELD_TYPE[field], id } : null);
+            }}
+            className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+          >
+            <option value="">— เลือก —</option>
+            {value && !options.some((item) => item.id === value) && (
+              <option value={value} disabled>อุปกรณ์เดิมใช้กับคำสั่งนี้ไม่ได้</option>
+            )}
+            {options.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        </label>
+      );
+    };
+    const route = choose('routeId', 'เส้นทาง', project.routes);
+    const reverse = (
+      <label className="col-span-2 flex items-center gap-2 text-[11px] text-slate-300">
+        <input type="checkbox" checked={Boolean(step.reverseRoute)}
+          onChange={(event) => updateStep(step.id, { reverseRoute: event.target.checked })} />
+        วิ่งย้อนทิศเส้นทาง
+      </label>
+    );
+    const cargo = choose('objectId', 'ของที่จะยก', project.objects);
+    switch (step.action) {
+      case 'move':
+        return <>{choose('robotId', 'รถ AMR ที่วิ่ง', robots)}{route}{reverse}</>;
+      case 'convoy-move': {
+        const rawIds = step.convoyRobotIds?.length
+          ? step.convoyRobotIds
+          : [step.robotId, step.targetRobotId].filter((id): id is string => Boolean(id));
+        const ids = Array.from(new Set(rawIds)).filter((id) => robots.some((r) => r.id === id)).slice(0, 3);
+        const maxCount = Math.min(3, Math.max(2, robots.length));
+        const count = Math.max(2, Math.min(maxCount, ids.length || 2));
+        const slots = Array.from({ length: count }, (_, i) => ids[i] ?? '');
+
+        const setConvoyCount = (nextCount: number) => {
+          const clamped = Math.max(2, Math.min(maxCount, nextCount));
+          const next = [...ids].slice(0, clamped);
+          while (next.length < clamped) {
+            const unused = robots.find((r) => !next.includes(r.id));
+            if (!unused) break;
+            next.push(unused.id);
+          }
+          updateStep(step.id, { convoyRobotIds: next });
+        };
+
+        return <>
+          <div className="col-span-2 flex items-center justify-between rounded border border-slate-800 bg-slate-950/70 px-2 py-1.5">
+            <span className="text-[11px] text-slate-300 font-medium">จำนวนรถในขบวน (2–3 คัน)</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={count <= 2}
+                onClick={() => setConvoyCount(count - 1)}
+                className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-slate-100 font-bold"
+                title="ลดจำนวนรถ"
+              >
+                −
+              </button>
+              <span className="min-w-[44px] text-center text-xs font-bold text-sky-300">
+                {count} คัน
+              </span>
+              <button
+                type="button"
+                disabled={count >= maxCount || robots.length < 3}
+                onClick={() => setConvoyCount(count + 1)}
+                className="w-6 h-6 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-slate-100 font-bold"
+                title={robots.length < 3 ? 'ต้องมีรถ AMR อย่างน้อย 3 คันบนผัง' : 'เพิ่มจำนวนรถ (สูงสุด 3 คัน)'}
+              >
+                +
+              </button>
+            </div>
+          </div>
+          {slots.map((slotId, index) => {
+            const label = index === 0 ? 'คันที่ 1 (รถนำ)' : `คันที่ ${index + 1} (ตามติด)`;
+            return (
+              <label key={index} className="flex min-w-0 flex-col gap-1 text-[11px] text-slate-300">
+                {label}
+                <select
+                  value={slotId}
+                  onFocus={() => onHighlightStepAsset(step.id, slotId ? { type: 'robot', id: slotId } : null)}
+                  onChange={(event) => {
+                    const id = event.target.value;
+                    const next = [...slots];
+                    next[index] = id;
+                    updateStep(step.id, { convoyRobotIds: Array.from(new Set(next.filter(Boolean))) });
+                    onHighlightStepAsset(step.id, id ? { type: 'robot', id } : null);
+                  }}
+                  className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                >
+                  <option value="">— เลือก —</option>
+                  {robots
+                    .filter((robot) => !slots.includes(robot.id) || robot.id === slotId)
+                    .map((robot) => (
+                      <option key={robot.id} value={robot.id}>{robot.name}</option>
+                    ))}
+                </select>
+              </label>
+            );
+          })}
+          {route}
+          <label className="col-span-2 flex items-center gap-2 text-[11px] text-slate-300">
+            ระยะห่าง {step.convoySpacing ?? 24} px
+            <input type="range" min={16} max={48} step={2} value={step.convoySpacing ?? 24}
+              onChange={(event) => updateStep(step.id, { convoySpacing: Number(event.target.value) })} />
+          </label>
+          {reverse}
+        </>;
+      }
+      case 'pick-station':
+        return <>{choose('robotId', 'รถที่มีแขน UR', mobileArms)}{choose('stationId', 'สถานีต้นทาง', stations)}{cargo}</>;
+      case 'transfer-amr':
+        return <>{choose('robotId', 'รถต้นทางที่มีแขน UR', mobileArms)}{choose('targetRobotId', 'รถ AMR ที่รับของ', robots.filter((robot) => robot.id !== step.robotId))}{cargo}</>;
+      case 'ur-load': {
+        const urMeta = project.stationURs.find((u) => u.id === step.urId);
+        const rMeta = project.robots.find((r) => r.id === step.robotId);
+        const oMeta = project.objects.find((o) => o.id === step.objectId);
+        const sMeta = project.stations.find((s) => s.id === step.stationId);
+        const pickPt = oMeta
+          ? (oMeta.initialStationId ? project.stations.find((s) => s.id === oMeta.initialStationId) ?? oMeta : oMeta)
+          : sMeta;
+        const warnings: string[] = [];
+        if (urMeta && pickPt) {
+          const d = Math.hypot(pickPt.x - urMeta.x, pickPt.y - urMeta.y);
+          if (d > FIXED_STATION_UR_REACH) {
+            warnings.push(`จุดหยิบอยู่นอกระยะยืด (${Math.round(d)} > ${FIXED_STATION_UR_REACH} px)`);
+          }
+        }
+        if (urMeta && rMeta) {
+          const d = Math.hypot(rMeta.x - urMeta.x, rMeta.y - urMeta.y);
+          if (d > FIXED_STATION_UR_REACH) {
+            warnings.push(`รถ ${rMeta.name} อยู่นอกระยะยืด (${Math.round(d)} > ${FIXED_STATION_UR_REACH} px)`);
+          }
+        }
+        return (
+          <>
+            {choose('urId', 'แขน UR ตั้งโต๊ะ', project.stationURs)}
+            {choose('objectId', 'ของที่จะหยิบ', project.objects)}
+            {choose('robotId', 'วางขึ้นรถ AMR', robots)}
+            {choose('stationId', 'สถานีต้นทาง (ถ้ามี)', stations)}
+            {warnings.length > 0 && (
+              <div className="col-span-2 rounded border border-rose-500/70 bg-rose-950/70 px-2 py-1.5 text-[10.5px] font-semibold text-rose-200">
+                ⚠ ระยะยืดไม่ถึง: {warnings.join(' · ')}
+              </div>
+            )}
+          </>
+        );
+      }
+      case 'ur-unload': {
+        const urMeta = project.stationURs.find((u) => u.id === step.urId);
+        const rMeta = project.robots.find((r) => r.id === step.robotId);
+        const sMeta = project.stations.find((s) => s.id === step.stationId);
+        const warnings: string[] = [];
+        if (urMeta && rMeta) {
+          const d = Math.hypot(rMeta.x - urMeta.x, rMeta.y - urMeta.y);
+          if (d > FIXED_STATION_UR_REACH) {
+            warnings.push(`รถ ${rMeta.name} อยู่นอกระยะยืด (${Math.round(d)} > ${FIXED_STATION_UR_REACH} px)`);
+          }
+        }
+        if (urMeta && sMeta) {
+          const d = Math.hypot(sMeta.x - urMeta.x, sMeta.y - urMeta.y);
+          if (d > FIXED_STATION_UR_REACH) {
+            warnings.push(`สถานี ${sMeta.code} อยู่นอกระยะยืด (${Math.round(d)} > ${FIXED_STATION_UR_REACH} px)`);
+          }
+        }
+        return (
+          <>
+            {choose('urId', 'แขน UR ตั้งโต๊ะ', project.stationURs)}
+            {choose('robotId', 'รถ AMR ที่บรรทุก', robots)}
+            {choose('stationId', 'วางลงสถานี', stations)}
+            {cargo}
+            {warnings.length > 0 && (
+              <div className="col-span-2 rounded border border-rose-500/70 bg-rose-950/70 px-2 py-1.5 text-[10.5px] font-semibold text-rose-200">
+                ⚠ ระยะยืดไม่ถึง: {warnings.join(' · ')}
+              </div>
+            )}
+          </>
+        );
+      }
+      case 'sensor-check': {
+        const passVal = step.sensorPass !== false;
+        return (
+          <>
+            {choose('sensorAssetId', 'เซนเซอร์ / WISE', sensors)}
+            {choose('robotId', 'รถ AMR ที่รอ (ถ้ามี)', robots)}
+            <div className="col-span-2 flex items-center gap-1.5 pt-0.5">
+              <span className="text-[10px] text-slate-400 shrink-0">ผลจำลอง:</span>
+              <button
+                type="button"
+                onClick={() => updateStep(step.id, { sensorPass: true })}
+                className={`flex-1 py-1 rounded border text-[10px] font-semibold transition ${
+                  passVal
+                    ? 'bg-emerald-600/25 border-emerald-400 text-emerald-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                ผ่าน — ไปต่อ
+              </button>
+              <button
+                type="button"
+                onClick={() => updateStep(step.id, { sensorPass: false })}
+                className={`flex-1 py-1 rounded border text-[10px] font-semibold transition ${
+                  !passVal
+                    ? 'bg-rose-600/30 border-rose-400 text-rose-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                ไม่ผ่าน — ค้างรอ
+              </button>
+            </div>
+          </>
+        );
+      }
+      case 'ur-kit':
+        if (!kitting || !configuredTray || !configuredFeed || !configuredStation) {
+          return <p className="col-span-2 text-xs text-amber-300">ใช้ได้กับผังที่เปิดโหมดจัดชุด Kitting เท่านั้น</p>;
+        }
+        return <>
+          {choose('urId', 'แขน UR ที่จัดชุด', project.stationURs, kitting.urId)}
+          <p className="self-end text-[11px] text-slate-300">{configuredFeed.name} → {configuredStation.name}<br />ถาดจัดชุด: {configuredTray.name}</p>
+        </>;
+      case 'qc-inspect': {
+        if (kitting && configuredTray) {
+          return <>
+            {choose('cameraAssetId', 'กล้องที่ใช้ตรวจ', cameras, kitting.cameraAssetId)}
+            <p className="self-end text-[11px] text-slate-300">ถาดที่ตรวจ: {configuredTray.name}</p>
+          </>;
+        }
+        const passVal = step.qcPass !== false;
+        return (
+          <>
+            {choose('cameraAssetId', 'กล้องที่ใช้ตรวจ', cameras)}
+            {choose('stationId', 'จุดที่ตรวจ (ถ้ามี)', stations)}
+            <div className="col-span-2 flex items-center gap-1.5 pt-0.5">
+              <span className="text-[10px] text-slate-400 shrink-0">ผลจำลอง:</span>
+              <button
+                type="button"
+                onClick={() => updateStep(step.id, { qcPass: true })}
+                className={`flex-1 py-1 rounded border text-[10px] font-semibold transition ${
+                  passVal
+                    ? 'bg-emerald-600/25 border-emerald-400 text-emerald-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                ผ่าน — ไปต่อ
+              </button>
+              <button
+                type="button"
+                onClick={() => updateStep(step.id, { qcPass: false })}
+                className={`flex-1 py-1 rounded border text-[10px] font-semibold transition ${
+                  !passVal
+                    ? 'bg-rose-600/30 border-rose-400 text-rose-200'
+                    : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                ไม่ผ่าน — ค้างรอ
+              </button>
+            </div>
+          </>
+        );
+      }
+      case 'wait':
+        return choose('robotId', 'รถ AMR ที่รอ (ถ้ามี)', robots);
+    }
   };
 
   const renderInspectorBody = () => {
@@ -400,23 +799,14 @@ export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
               className="w-full mt-0.5 px-2 py-1 rounded bg-slate-900 border border-slate-700 text-slate-100"
             />
           </div>
-          <div>
-            <label className="text-[10px] text-slate-400">รัศมีระยะเอื้อม ({ur.reach}px)</label>
-            <input
-              type="range"
-              min={24}
-              max={85}
-              value={ur.reach}
-              onChange={(e) =>
-                onUpdateProject((p) => ({
-                  ...p,
-                  stationURs: p.stationURs.map((x) =>
-                    x.id === ur.id ? { ...x, reach: Number(e.target.value) } : x
-                  ),
-                }))
-              }
-              className="w-full accent-sky-400"
-            />
+          <div className="rounded border border-slate-800 bg-slate-900/80 px-2.5 py-2 text-[11px] text-slate-300">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">ระยะยืดสูงสุด (คงที่)</span>
+              <span className="font-mono font-bold text-sky-300">{FIXED_STATION_UR_REACH} px</span>
+            </div>
+            <p className="mt-1 text-[10px] text-slate-400">
+              ล็อกตามสเกลแขน UR ในผัง 2D — หากรถหรือของอยู่นอกวงกลมนี้จะแจ้งเตือนสีแดง
+            </p>
           </div>
         </div>
       );
@@ -672,7 +1062,7 @@ export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
       </div>
 
       {/* Tab Body */}
-      <div className="flex-1 overflow-y-auto">
+      <div ref={flowPanel} className="flex-1 overflow-y-auto">
         {tab === 'inspector' && renderInspectorBody()}
 
         {tab === 'routes' && (
@@ -865,407 +1255,142 @@ export const SandboxInspector: React.FC<SandboxInspectorProps> = ({
             )}
 
             {project.steps.map((step, idx) => {
+              const title = step.title.replace(/^\d+\.\s+/, '');
               const isCurrent = mode === 'modeA' && sim.activeStepIndex === idx;
+              const isDragging = draggingStepId === step.id;
+              const isJustAdded = justAddedStepId === step.id;
+              const indicator = dropPosition?.id === step.id ? dropPosition : null;
               return (
-                <div
+                <article
                   key={step.id}
-                  className={`p-2.5 rounded-lg border space-y-2 ${
-                    isCurrent
-                      ? 'bg-sky-950/40 border-sky-400 shadow-sm'
-                      : 'bg-slate-900/70 border-slate-800'
+                  aria-label={`ขั้นตอน ${idx + 1}: ${title}`}
+                  data-flow-step={step.id}
+                  onPointerDown={(event) => {
+                    const target = event.target as Element;
+                    if (event.button !== 0 || target.closest('input, select, button, label')) return;
+                    event.preventDefault();
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    stepDrag.current = { id: step.id, pointer: event.pointerId, startY: event.clientY,
+                      y: event.clientY, x: event.clientX, frame: null };
+                    onHighlightStepAsset(step.id, null);
+                  }}
+                  onPointerMove={(event) => {
+                    const drag = stepDrag.current;
+                    if (!drag || drag.pointer !== event.pointerId) return;
+                    drag.x = event.clientX;
+                    drag.y = event.clientY;
+                    if (drag.frame === null && Math.abs(drag.y - drag.startY) > 5) {
+                      setDraggingStepId(drag.id);
+                      trackStepDrag();
+                    }
+                  }}
+                  onPointerUp={(event) => finishStepDrag(event, true)}
+                  onPointerCancel={(event) => finishStepDrag(event, false)}
+                  onLostPointerCapture={(event) => finishStepDrag(event, false)}
+                  className={`relative space-y-2.5 rounded-lg border p-3 transition select-none ${
+                    isJustAdded ? 'animate-step-pop-in ring-2 ring-sky-400/80 border-sky-400 bg-sky-950/50 ' : ''
+                  }${
+                    isDragging
+                      ? 'cursor-grabbing opacity-50 ring-2 ring-sky-400 scale-[0.98] border-sky-400 bg-sky-950/60'
+                      : isCurrent
+                      ? 'cursor-grab border-sky-400 bg-sky-950/40'
+                      : 'cursor-grab border-slate-700 bg-slate-900/70 hover:border-slate-600'
                   }`}
                 >
-                  <div className="flex items-center gap-1">
-                    <input
-                      value={step.title}
-                      onChange={(e) => updateStep(step.id, { title: e.target.value })}
-                      className="flex-1 bg-transparent text-slate-100 font-semibold text-[11px] focus:outline-none focus:bg-slate-800 px-1 rounded"
+                  {indicator && (
+                    <div
+                      aria-hidden="true"
+                      className={`pointer-events-none absolute inset-x-0 h-1 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.95)] ${
+                        indicator.after ? '-bottom-1.5' : '-top-1.5'
+                      }`}
                     />
-                    <button
-                      onClick={() => moveStepOrder(idx, -1)}
-                      className="p-0.5 text-slate-400 hover:text-white"
-                      title="เลื่อนขึ้น"
-                    >
-                      <ArrowUp className="w-3 h-3" />
+                  )}
+                  <div className="flex touch-none items-center gap-2">
+                    <GripVertical className="h-4 w-4 shrink-0 text-slate-400" aria-label="กดค้างแล้วลากเพื่อสลับลำดับ" />
+                    <span className="shrink-0 text-xs font-bold text-sky-300">{idx + 1}.</span>
+                    <input
+                      aria-label={`ชื่อขั้นตอน ${idx + 1}`}
+                      value={title}
+                      onFocus={() => onHighlightStepAsset(step.id, null)}
+                      onChange={(event) => updateStep(step.id, { title: event.target.value })}
+                      className="min-w-0 flex-1 rounded bg-transparent px-1 text-xs font-semibold text-slate-100 focus:bg-slate-800 cursor-text"
+                    />
+                    <button type="button" disabled={idx === 0}
+                      onClick={() => reorderStep(step.id, project.steps[idx - 1].id, false)}
+                      className="p-0.5 text-slate-300 hover:text-white disabled:opacity-30 cursor-pointer" title="เลื่อนขึ้น" aria-label={`เลื่อนขั้นตอน ${idx + 1} ขึ้น`}>
+                      <ArrowUp className="h-4 w-4" />
                     </button>
-                    <button
-                      onClick={() => moveStepOrder(idx, 1)}
-                      className="p-0.5 text-slate-400 hover:text-white"
-                      title="เลื่อนลง"
-                    >
-                      <ArrowDown className="w-3 h-3" />
+                    <button type="button" disabled={idx === project.steps.length - 1}
+                      onClick={() => reorderStep(step.id, project.steps[idx + 1].id, true)}
+                      className="p-0.5 text-slate-300 hover:text-white disabled:opacity-30 cursor-pointer" title="เลื่อนลง" aria-label={`เลื่อนขั้นตอน ${idx + 1} ลง`}>
+                      <ArrowDown className="h-4 w-4" />
                     </button>
-                    <button
-                      onClick={() => deleteStep(step.id)}
-                      className="p-0.5 text-rose-400 hover:text-rose-300"
-                      title="ลบ Step"
-                    >
-                      <Trash2 className="w-3 h-3" />
+                    <button type="button" onClick={() => deleteStep(step.id)}
+                      className="p-0.5 text-rose-400 hover:text-rose-300 cursor-pointer" title="ลบขั้นตอน" aria-label={`ลบขั้นตอน ${idx + 1}`}>
+                      <Trash2 className="h-4 w-4" />
                     </button>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-1.5">
-                    <select
-                      value={step.action}
-                      onChange={(e) => {
-                        const nextAction = e.target.value as FlowStepAction;
-                        if (nextAction === 'convoy-move') {
-                          const defaultIds = project.robots.slice(0, 2).map((r) => r.id);
-                          updateStep(step.id, {
-                            action: nextAction,
-                            convoyRobotIds:
-                              step.convoyRobotIds && step.convoyRobotIds.length >= 2
-                                ? step.convoyRobotIds
-                                : defaultIds,
-                            convoySpacing: step.convoySpacing ?? 24,
-                            routeId: step.routeId || project.routes[0]?.id,
-                          });
-                        } else {
-                          updateStep(step.id, { action: nextAction });
-                        }
-                      }}
-                      className="col-span-2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-[10px] text-slate-200"
-                    >
-                      {(Object.keys(ACTION_LABELS) as FlowStepAction[]).map((k) => (
-                        <option key={k} value={k}>
-                          {ACTION_LABELS[k]}
-                        </option>
-                      ))}
-                    </select>
-                    <div className="flex items-center gap-1 bg-slate-950 border border-slate-700 rounded px-1.5">
-                      <input
-                        type="number"
-                        min={1}
-                        max={30}
-                        step={0.5}
-                        value={step.duration}
-                        onChange={(e) =>
-                          updateStep(step.id, { duration: Math.max(0.5, Number(e.target.value)) })
-                        }
-                        className="w-full bg-transparent text-[10px] text-slate-200 font-mono focus:outline-none"
-                      />
-                      <span className="text-[9px] text-slate-500">วิ</span>
-                    </div>
+                  <div className="flex items-end gap-2">
+                    <label className="flex min-w-0 flex-1 flex-col gap-1 text-[11px] text-slate-300">
+                      คำสั่ง
+                      <select value={step.action}
+                        onFocus={() => onHighlightStepAsset(step.id, null)}
+                        onChange={(event) => {
+                          const action = event.target.value as FlowStepAction;
+                          const patch: Partial<FlowStep> = { action };
+                          if (action === 'convoy-move') {
+                            patch.convoyRobotIds = step.convoyRobotIds?.length ? step.convoyRobotIds : project.robots.slice(0, 2).map((robot) => robot.id);
+                            patch.convoySpacing = step.convoySpacing ?? 24;
+                            patch.routeId = step.routeId || project.routes[0]?.id;
+                          }
+                          if ((action === 'pick-station' || action === 'transfer-amr') &&
+                              !project.robots.some((robot) => robot.id === step.robotId && robot.kind === 'amr-ur')) {
+                            patch.robotId = project.robots.find((robot) => robot.kind === 'amr-ur')?.id ?? '';
+                          }
+                          if (action === 'ur-load' || action === 'ur-unload') {
+                            patch.urId = step.urId || project.stationURs[0]?.id;
+                            patch.robotId = step.robotId || project.robots[0]?.id;
+                            patch.stationId = step.stationId || project.stations[0]?.id;
+                            patch.objectId = step.objectId || project.objects[0]?.id;
+                          }
+                          if (action === 'sensor-check') {
+                            patch.sensorAssetId = step.sensorAssetId || project.assets.find((a) => a.kind === 'sensor' || a.kind === 'wise')?.id;
+                            patch.sensorPass = step.sensorPass ?? true;
+                          }
+                          if (action === 'qc-inspect') {
+                            patch.cameraAssetId = step.cameraAssetId || project.assets.find((a) => a.kind === 'camera')?.id;
+                            patch.qcPass = step.qcPass ?? true;
+                          }
+                          updateStep(step.id, patch);
+                          onHighlightStepAsset(step.id, null);
+                        }}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100"
+                      >
+                        {ACTION_GROUPS.map((group) => {
+                          const visibleActions = group.actions.filter(
+                            ([act]) => act !== 'ur-kit' || Boolean(project.kitting?.enabled) || step.action === 'ur-kit'
+                          );
+                          if (visibleActions.length === 0) return null;
+                          return (
+                            <optgroup key={group.title} label={group.title}>
+                              {visibleActions.map(([action, label]) => (
+                                <option key={action} value={action}>{label}</option>
+                              ))}
+                            </optgroup>
+                          );
+                        })}
+                      </select>
+                    </label>
+                    <label className="flex w-20 shrink-0 flex-col gap-1 text-[11px] text-slate-300">
+                      เวลา (วิ)
+                      <input type="number" min={0.5} step={0.5} value={step.duration}
+                        onChange={(event) => updateStep(step.id, { duration: Math.max(0.5, Number(event.target.value)) })}
+                        className="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100" />
+                    </label>
                   </div>
-
-                  {/* Contextual selectors per action type */}
-                  <div className="grid grid-cols-2 gap-1.5 text-[10px]">
-                    {step.action !== 'ur-unload' &&
-                      step.action !== 'ur-kit' &&
-                      step.action !== 'qc-inspect' &&
-                      step.action !== 'convoy-move' && (
-                        <select
-                          value={step.robotId ?? ''}
-                          onChange={(e) => updateStep(step.id, { robotId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">เลือก AMR...</option>
-                          {project.robots.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              รถ {r.name}
-                            </option>
-                          ))}
-                        </select>
-                      )}
-
-                    {step.action === 'convoy-move' && (() => {
-                      const ids = step.convoyRobotIds ?? [];
-                      const setSlot = (slotIdx: number, val: string) => {
-                        const next = [...ids];
-                        while (next.length <= slotIdx) next.push('');
-                        next[slotIdx] = val;
-                        const cleaned = next.filter((v, i) => Boolean(v) && next.indexOf(v) === i);
-                        updateStep(step.id, { convoyRobotIds: cleaned });
-                      };
-                      return (
-                        <div className="col-span-2 space-y-1.5 bg-slate-950/70 border border-sky-500/35 rounded-md p-2">
-                          <div className="text-[10px] font-bold text-sky-300">
-                            ลำดับขบวนแถวตอนเรียง 1 (คันนำ → คันตาม)
-                          </div>
-                          <div className="grid grid-cols-3 gap-1">
-                            {[0, 1, 2].map((slotIdx) => (
-                              <select
-                                key={slotIdx}
-                                value={ids[slotIdx] ?? ''}
-                                onChange={(e) => setSlot(slotIdx, e.target.value)}
-                                className="px-1 py-1 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-200"
-                              >
-                                <option value="">
-                                  {slotIdx === 0 ? '#1 คันนำ...' : slotIdx === 1 ? '#2 ตาม...' : '#3 (ไม่บังคับ)'}
-                                </option>
-                                {project.robots.map((r) => (
-                                  <option key={r.id} value={r.id}>
-                                    #{slotIdx + 1} {r.name}
-                                  </option>
-                                ))}
-                              </select>
-                            ))}
-                          </div>
-                          <select
-                            value={step.routeId ?? ''}
-                            onChange={(e) => updateStep(step.id, { routeId: e.target.value })}
-                            className="w-full px-1.5 py-1 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-200"
-                          >
-                            <option value="">เลือกเส้นทางเดินขบวน...</option>
-                            {project.routes.map((rt) => (
-                              <option key={rt.id} value={rt.id}>
-                                {rt.name}
-                              </option>
-                            ))}
-                          </select>
-                          <div className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
-                            <span className="shrink-0">ระยะเว้นห่าง: {step.convoySpacing ?? 24}px</span>
-                            <input
-                              type="range"
-                              min={16}
-                              max={48}
-                              step={2}
-                              value={step.convoySpacing ?? 24}
-                              onChange={(e) =>
-                                updateStep(step.id, { convoySpacing: Number(e.target.value) })
-                              }
-                              className="flex-1 accent-sky-400"
-                            />
-                          </div>
-                          <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={Boolean(step.reverseRoute)}
-                              onChange={(e) =>
-                                updateStep(step.id, { reverseRoute: e.target.checked })
-                              }
-                              className="accent-sky-400"
-                            />
-                            <span>เดินขบวนย้อนเส้นทางกลับ (Reverse)</span>
-                          </label>
-                        </div>
-                      );
-                    })()}
-
-                    {step.action === 'ur-kit' && (
-                      <>
-                        <select
-                          value={step.urId ?? ''}
-                          onChange={(e) => updateStep(step.id, { urId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">แขน UR...</option>
-                          {project.stationURs.map((u) => (
-                            <option key={u.id} value={u.id}>
-                              {u.name}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.feedStationId ?? ''}
-                          onChange={(e) => updateStep(step.id, { feedStationId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">โต๊ะป้อน (F)...</option>
-                          {project.stations.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              สถานี {s.code}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.stationId ?? ''}
-                          onChange={(e) => updateStep(step.id, { stationId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">จุดจัดถาด (A)...</option>
-                          {project.stations.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              สถานี {s.code}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.objectId ?? ''}
-                          onChange={(e) => updateStep(step.id, { objectId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">ถาดจัดชุด...</option>
-                          {project.objects.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {o.name}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    )}
-
-                    {step.action === 'qc-inspect' && (
-                      <>
-                        <select
-                          value={step.cameraAssetId ?? ''}
-                          onChange={(e) => updateStep(step.id, { cameraAssetId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">กล้อง QC...</option>
-                          {project.assets
-                            .filter((a) => a.kind === 'camera')
-                            .map((a) => (
-                              <option key={a.id} value={a.id}>
-                                {a.name}
-                              </option>
-                            ))}
-                        </select>
-                        <select
-                          value={step.objectId ?? ''}
-                          onChange={(e) => updateStep(step.id, { objectId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">ถาดที่ตรวจ...</option>
-                          {project.objects.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {o.name}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    )}
-
-                    {step.action === 'move' && (
-                      <>
-                        <select
-                          value={step.routeId ?? ''}
-                          onChange={(e) => updateStep(step.id, { routeId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">เลือกเส้นทาง...</option>
-                          {project.routes.map((rt) => (
-                            <option key={rt.id} value={rt.id}>
-                              {rt.name}
-                            </option>
-                          ))}
-                        </select>
-                        <label className="col-span-2 flex items-center gap-1.5 text-slate-300 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(step.reverseRoute)}
-                            onChange={(e) =>
-                              updateStep(step.id, { reverseRoute: e.target.checked })
-                            }
-                            className="accent-sky-400"
-                          />
-                          <span>วิ่งย้อนเส้นทางกลับ (Reverse)</span>
-                        </label>
-                      </>
-                    )}
-
-                    {step.action === 'pick-station' && (
-                      <>
-                        <select
-                          value={step.stationId ?? ''}
-                          onChange={(e) => updateStep(step.id, { stationId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">จากสถานี...</option>
-                          {project.stations.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              สถานี {s.code}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.objectId ?? ''}
-                          onChange={(e) => updateStep(step.id, { objectId: e.target.value })}
-                          className="col-span-2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">เลือก Object...</option>
-                          {project.objects.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {o.name}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    )}
-
-                    {step.action === 'transfer-amr' && (
-                      <>
-                        <select
-                          value={step.targetRobotId ?? ''}
-                          onChange={(e) => updateStep(step.id, { targetRobotId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">ส่งให้รถ...</option>
-                          {project.robots.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              รถ {r.name}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.objectId ?? ''}
-                          onChange={(e) => updateStep(step.id, { objectId: e.target.value })}
-                          className="col-span-2 px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">เลือก Object...</option>
-                          {project.objects.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {o.name}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    )}
-
-                    {step.action === 'ur-unload' && (
-                      <>
-                        <select
-                          value={step.urId ?? ''}
-                          onChange={(e) => updateStep(step.id, { urId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">แขน UR...</option>
-                          {project.stationURs.map((u) => (
-                            <option key={u.id} value={u.id}>
-                              {u.name}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.robotId ?? ''}
-                          onChange={(e) => updateStep(step.id, { robotId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">ยกจากรถ...</option>
-                          {project.robots.map((r) => (
-                            <option key={r.id} value={r.id}>
-                              รถ {r.name}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.stationId ?? ''}
-                          onChange={(e) => updateStep(step.id, { stationId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">วางลงสถานี...</option>
-                          {project.stations.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              สถานี {s.code}
-                            </option>
-                          ))}
-                        </select>
-                        <select
-                          value={step.objectId ?? ''}
-                          onChange={(e) => updateStep(step.id, { objectId: e.target.value })}
-                          className="px-1.5 py-1 rounded bg-slate-950 border border-slate-700 text-slate-200"
-                        >
-                          <option value="">Object...</option>
-                          {project.objects.map((o) => (
-                            <option key={o.id} value={o.id}>
-                              {o.name}
-                            </option>
-                          ))}
-                        </select>
-                      </>
-                    )}
-                  </div>
-                </div>
+                  <div className="grid grid-cols-2 gap-2">{renderStepFields(step)}</div>
+                </article>
               );
             })}
           </div>

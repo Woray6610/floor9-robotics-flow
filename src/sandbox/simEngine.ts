@@ -1,8 +1,9 @@
-import { KITTING_RECIPES } from './presets';
+import { FIXED_STATION_UR_REACH, KITTING_RECIPES } from './presets';
 import {
   KittingPartType,
   RoutePoint,
   SandboxProject,
+  SimAssetCheckVisual,
   SimConvoyVisual,
   SimKittingPart,
   SimKittingState,
@@ -21,6 +22,28 @@ function lerp(a: number, b: number, t: number): number {
 function smoothstep(t: number): number {
   const c = Math.max(0, Math.min(1, t));
   return c * c * (3 - 2 * c);
+}
+
+function clampToReach(
+  baseX: number,
+  baseY: number,
+  targetX: number,
+  targetY: number,
+  maxReach: number
+): { x: number; y: number; dist: number; exceeded: boolean } {
+  const dx = targetX - baseX;
+  const dy = targetY - baseY;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= maxReach || dist < 1e-4) {
+    return { x: targetX, y: targetY, dist, exceeded: false };
+  }
+  const ratio = maxReach / dist;
+  return {
+    x: baseX + dx * ratio,
+    y: baseY + dy * ratio,
+    dist,
+    exceeded: true,
+  };
 }
 
 /**
@@ -114,18 +137,22 @@ export function getTotalDuration(project: SandboxProject, mode: SimulationMode):
   }
 
   const isMissingS3 = Boolean(project.kitting?.enabled && project.kitting.fault === 'missingS3');
-  if (isMissingS3) {
-    let sum = 0;
-    for (const s of project.steps) {
-      sum += Math.max(0.5, s.duration);
-      if (s.action === 'qc-inspect') {
-        // Hold briefly after QC so the red QC HOLD state is clearly visible at A
-        return Math.max(1, sum + 1.5);
-      }
+  const kittingEnabled = Boolean(project.kitting?.enabled);
+
+  let sum = 0;
+  for (const s of project.steps) {
+    sum += Math.max(0.5, s.duration);
+    if (isMissingS3 && s.action === 'qc-inspect') {
+      // Hold briefly after QC so the red QC HOLD state is clearly visible at A
+      return Math.max(1, sum + 1.5);
+    }
+    if (s.action === 'sensor-check' && s.sensorPass === false) {
+      return Math.max(1, sum + 1.5);
+    }
+    if (!kittingEnabled && s.action === 'qc-inspect' && s.qcPass === false) {
+      return Math.max(1, sum + 1.5);
     }
   }
-
-  const sum = project.steps.reduce((acc, s) => acc + Math.max(0.5, s.duration), 0);
   return Math.max(1, sum);
 }
 
@@ -290,6 +317,7 @@ export function evaluateSandbox(
   let cursor = 0;
   let qcHaltedFlow = false;
   let activeConvoy: SimConvoyVisual | undefined;
+  let activeAssetCheck: SimAssetCheckVisual | undefined;
 
   for (let i = 0; i < project.steps.length; i++) {
     const step = project.steps[i];
@@ -459,6 +487,196 @@ export function evaluateSandbox(
           qcHaltedFlow = true; // Stop all subsequent AMR pick/move steps!
         }
       }
+    } else if (step.action === 'qc-inspect' && !kittingState) {
+      // Generic camera inspection (works on any layout without requiring Kitting mode)
+      const cam = step.cameraAssetId
+        ? project.assets.find((a) => a.id === step.cameraAssetId)
+        : project.assets.find((a) => a.kind === 'camera');
+      const st = step.stationId ? project.stations.find((s) => s.id === step.stationId) : undefined;
+      const obj = step.objectId ? objects[step.objectId] : undefined;
+      const cx = st?.x ?? obj?.x ?? cam?.x ?? 0;
+      const cy = st?.y ?? obj?.y ?? cam?.y ?? 0;
+      const passed = step.qcPass !== false;
+
+      if (isActive) {
+        if (cam) {
+          activeAssetCheck = {
+            assetId: cam.id,
+            kind: 'camera',
+            status: 'checking',
+            label: `${cam.name}: กำลังตรวจ...`,
+            x: cx,
+            y: cy,
+          };
+        }
+      } else if (isCompleted) {
+        if (passed) {
+          if (cam) {
+            activeAssetCheck = {
+              assetId: cam.id,
+              kind: 'camera',
+              status: 'pass',
+              label: `${cam.name}: ตรวจผ่าน`,
+              x: cx,
+              y: cy,
+            };
+          }
+        } else {
+          if (cam) {
+            activeAssetCheck = {
+              assetId: cam.id,
+              kind: 'camera',
+              status: 'hold',
+              label: `${cam.name}: ไม่ผ่าน • ค้างรอ`,
+              x: cx,
+              y: cy,
+            };
+          }
+          activeStepIndex = i;
+          activeStepTitle = `${step.title} — กล้องตรวจไม่ผ่าน (ค้างรอ)`;
+          qcHaltedFlow = true;
+        }
+      }
+    } else if (step.action === 'sensor-check') {
+      const sensor = step.sensorAssetId
+        ? project.assets.find((a) => a.id === step.sensorAssetId)
+        : project.assets.find((a) => a.kind === 'sensor' || a.kind === 'wise');
+      const rState = step.robotId ? robots[step.robotId] : undefined;
+      const passed = step.sensorPass !== false;
+      const sx = sensor?.x ?? rState?.x ?? 0;
+      const sy = sensor?.y ?? rState?.y ?? 0;
+
+      if (isActive) {
+        if (rState) rState.status = `รอ${sensor?.name ?? 'เซนเซอร์'}ยืนยัน...`;
+        if (sensor) {
+          activeAssetCheck = {
+            assetId: sensor.id,
+            kind: 'sensor',
+            status: 'checking',
+            label: `${sensor.name}: กำลังตรวจ...`,
+            x: sx,
+            y: sy,
+          };
+        }
+      } else if (isCompleted) {
+        if (passed) {
+          if (rState) rState.status = `${sensor?.name ?? 'เซนเซอร์'}ยืนยันผ่าน`;
+          if (sensor) {
+            activeAssetCheck = {
+              assetId: sensor.id,
+              kind: 'sensor',
+              status: 'pass',
+              label: `${sensor.name}: ยืนยันผ่าน`,
+              x: sx,
+              y: sy,
+            };
+          }
+        } else {
+          if (rState) rState.status = `ค้างที่จุดจอด — ${sensor?.name ?? 'เซนเซอร์'}ยังไม่ยืนยัน`;
+          if (sensor) {
+            activeAssetCheck = {
+              assetId: sensor.id,
+              kind: 'sensor',
+              status: 'hold',
+              label: `${sensor.name}: ยังไม่ยืนยัน • ค้างรอ`,
+              x: sx,
+              y: sy,
+            };
+          }
+          activeStepIndex = i;
+          activeStepTitle = `${step.title} — เซนเซอร์ไม่ยืนยัน (ค้างที่จุดจอด)`;
+          qcHaltedFlow = true;
+        }
+      }
+    } else if (step.action === 'ur-load' && step.urId && step.robotId) {
+      const urState = stationURs[step.urId];
+      const urMeta = project.stationURs.find((u) => u.id === step.urId);
+      const rState = robots[step.robotId];
+      const rMeta = project.robots.find((rm) => rm.id === step.robotId);
+      const station = step.stationId ? project.stations.find((s) => s.id === step.stationId) : undefined;
+      const obj = step.objectId ? objects[step.objectId] : undefined;
+      const pickX = obj ? obj.x : station?.x;
+      const pickY = obj ? obj.y : station?.y;
+
+      if (urState && rState && pickX !== undefined && pickY !== undefined) {
+        const homeX = urState.x + 9;
+        const homeY = urState.y - 5;
+        const pickCheck = clampToReach(urState.x, urState.y, pickX, pickY, FIXED_STATION_UR_REACH);
+        const dropCheck = clampToReach(urState.x, urState.y, rState.x, rState.y, FIXED_STATION_UR_REACH);
+
+        if (pickCheck.exceeded || dropCheck.exceeded) {
+          const badTarget = pickCheck.exceeded ? { x: pickX, y: pickY } : { x: rState.x, y: rState.y };
+          const clamped = pickCheck.exceeded ? pickCheck : dropCheck;
+          urState.outOfReach = true;
+          urState.outOfReachTarget = badTarget;
+          urState.outOfReachReason = pickCheck.exceeded
+            ? `ชิ้นงาน/จุดหยิบอยู่นอกระยะยืด (${Math.round(pickCheck.dist)} > ${FIXED_STATION_UR_REACH} px)`
+            : `รถ ${rMeta?.name ?? 'AMR'} อยู่นอกระยะยืด (${Math.round(dropCheck.dist)} > ${FIXED_STATION_UR_REACH} px)`;
+          urState.status = `⚠ ยืดไม่ถึง: ${urState.outOfReachReason}`;
+          urState.armEndX = clamped.x;
+          urState.armEndY = clamped.y;
+          urState.holdingObjectId = null;
+          if (isActive) {
+            rState.status = `⚠ อยู่นอกระยะเอื้อม ${urMeta?.name ?? 'UR'}`;
+          }
+        } else {
+          if (isActive) {
+            urState.status = step.title;
+            rState.status = `รอ ${urMeta?.name ?? 'UR'} วางของขึ้นรถ`;
+          }
+
+          if (isCompleted) {
+            urState.armEndX = homeX;
+            urState.armEndY = homeY;
+            urState.holdingObjectId = null;
+            urState.status = 'ถอนแขนพ้นรถแล้ว';
+            if (obj) {
+              rState.carryingObjectId = obj.id;
+              obj.x = rState.x;
+              obj.y = rState.y;
+              obj.angle = rState.angle;
+              obj.holderType = 'amr';
+              obj.holderLabel = `บนหลังรถ ${rMeta?.name ?? rState.id}`;
+            }
+          } else {
+            if (p < 0.3) {
+              // Reach to object/station to pick
+              const k = smoothstep(p / 0.3);
+              urState.armEndX = lerp(homeX, pickX, k);
+              urState.armEndY = lerp(homeY, pickY, k);
+            } else if (p < 0.78) {
+              // Carry object from pick point onto MR/AMR deck
+              const k = smoothstep((p - 0.3) / 0.48);
+              const ex = lerp(pickX, rState.x, k);
+              const ey = lerp(pickY, rState.y, k);
+              urState.armEndX = ex;
+              urState.armEndY = ey;
+              if (obj) {
+                urState.holdingObjectId = obj.id;
+                obj.x = ex;
+                obj.y = ey;
+                obj.holderType = 'ur-station';
+                obj.holderLabel = `แขน ${urMeta?.name ?? 'UR'} กำลังวางขึ้น ${rMeta?.name ?? 'รถ'}`;
+              }
+            } else {
+              // Place onto MR deck and retract arm clear
+              const k = smoothstep((p - 0.78) / 0.22);
+              urState.armEndX = lerp(rState.x, homeX, k);
+              urState.armEndY = lerp(rState.y, homeY, k);
+              urState.holdingObjectId = null;
+              urState.status = 'กำลังถอนแขนพ้นรถ';
+              if (obj) {
+                rState.carryingObjectId = obj.id;
+                obj.x = rState.x;
+                obj.y = rState.y;
+                obj.angle = rState.angle;
+                obj.holderType = 'amr';
+                obj.holderLabel = `บนหลังรถ ${rMeta?.name ?? rState.id}`;
+              }
+            }
+          }
+        }
+      }
     } else if (step.action === 'move' && step.robotId && step.routeId) {
       const rState = robots[step.robotId];
       const route = project.routes.find((rt) => rt.id === step.routeId);
@@ -506,9 +724,9 @@ export function evaluateSandbox(
           const rMeta = project.robots.find((rm) => rm.id === rid);
           if (!rState) return;
 
-          // Leader travels 0 -> routeLen; follower k trails behind by k * spacing
-          // At arrival (p=1), leader stops at route end and followers park in single-file behind it!
-          const memberDist = leadDist - idx * spacing;
+          // Leader travels 0 -> routeLen; followers start locked at route start (e.g. Station A)
+          // and roll out in exact single-file caravan formation as soon as the leader clears idx * spacing!
+          const memberDist = Math.max(0, leadDist - idx * spacing);
           const sampled = samplePolylineAtDistance2D(pts, memberDist);
 
           rState.x = sampled.x;
@@ -673,55 +891,72 @@ export function evaluateSandbox(
       const obj = step.objectId ? objects[step.objectId] : undefined;
 
       if (urState && rState && station) {
-        if (isActive) {
-          urState.status = step.title;
-          rState.status = `รอ ${urMeta?.name ?? 'UR'} ยกของลง`;
-        }
         const homeX = urState.x + 9;
         const homeY = urState.y - 5;
+        const pickCheck = clampToReach(urState.x, urState.y, rState.x, rState.y, FIXED_STATION_UR_REACH);
+        const dropCheck = clampToReach(urState.x, urState.y, station.x, station.y, FIXED_STATION_UR_REACH);
 
-        if (isCompleted) {
-          urState.armEndX = homeX;
-          urState.armEndY = homeY;
+        if (pickCheck.exceeded || dropCheck.exceeded) {
+          const badTarget = pickCheck.exceeded ? { x: rState.x, y: rState.y } : { x: station.x, y: station.y };
+          const clamped = pickCheck.exceeded ? pickCheck : dropCheck;
+          urState.outOfReach = true;
+          urState.outOfReachTarget = badTarget;
+          urState.outOfReachReason = pickCheck.exceeded
+            ? `รถ AMR อยู่นอกระยะยืด (${Math.round(pickCheck.dist)} > ${FIXED_STATION_UR_REACH} px)`
+            : `สถานี ${station.code} อยู่นอกระยะยืด (${Math.round(dropCheck.dist)} > ${FIXED_STATION_UR_REACH} px)`;
+          urState.status = `⚠ ยืดไม่ถึง: ${urState.outOfReachReason}`;
+          urState.armEndX = clamped.x;
+          urState.armEndY = clamped.y;
           urState.holdingObjectId = null;
-          rState.carryingObjectId = null;
-          if (obj) {
-            obj.x = station.x;
-            obj.y = station.y;
-            obj.angle = 0;
-            obj.holderType = 'station';
-            obj.holderLabel = `สถานี ${station.code}`;
-          }
         } else {
-          if (p < 0.3) {
-            const k = smoothstep(p / 0.3);
-            urState.armEndX = lerp(homeX, rState.x, k);
-            urState.armEndY = lerp(homeY, rState.y, k);
-          } else if (p < 0.8) {
-            const k = smoothstep((p - 0.3) / 0.5);
-            const ex = lerp(rState.x, station.x, k);
-            const ey = lerp(rState.y, station.y, k);
-            urState.armEndX = ex;
-            urState.armEndY = ey;
-            rState.carryingObjectId = null;
-            if (obj) {
-              urState.holdingObjectId = obj.id;
-              obj.x = ex;
-              obj.y = ey;
-              obj.holderType = 'ur-station';
-              obj.holderLabel = `แขน ${urMeta?.name ?? 'UR'} กำลังยกลง ${station.code}`;
-            }
-          } else {
-            const k = smoothstep((p - 0.8) / 0.2);
-            urState.armEndX = lerp(station.x, homeX, k);
-            urState.armEndY = lerp(station.y, homeY, k);
+          if (isActive) {
+            urState.status = step.title;
+            rState.status = `รอ ${urMeta?.name ?? 'UR'} ยกของลง`;
+          }
+
+          if (isCompleted) {
+            urState.armEndX = homeX;
+            urState.armEndY = homeY;
             urState.holdingObjectId = null;
+            rState.carryingObjectId = null;
             if (obj) {
               obj.x = station.x;
               obj.y = station.y;
               obj.angle = 0;
               obj.holderType = 'station';
               obj.holderLabel = `สถานี ${station.code}`;
+            }
+          } else {
+            if (p < 0.3) {
+              const k = smoothstep(p / 0.3);
+              urState.armEndX = lerp(homeX, rState.x, k);
+              urState.armEndY = lerp(homeY, rState.y, k);
+            } else if (p < 0.8) {
+              const k = smoothstep((p - 0.3) / 0.5);
+              const ex = lerp(rState.x, station.x, k);
+              const ey = lerp(rState.y, station.y, k);
+              urState.armEndX = ex;
+              urState.armEndY = ey;
+              rState.carryingObjectId = null;
+              if (obj) {
+                urState.holdingObjectId = obj.id;
+                obj.x = ex;
+                obj.y = ey;
+                obj.holderType = 'ur-station';
+                obj.holderLabel = `แขน ${urMeta?.name ?? 'UR'} กำลังยกลง ${station.code}`;
+              }
+            } else {
+              const k = smoothstep((p - 0.8) / 0.2);
+              urState.armEndX = lerp(station.x, homeX, k);
+              urState.armEndY = lerp(station.y, homeY, k);
+              urState.holdingObjectId = null;
+              if (obj) {
+                obj.x = station.x;
+                obj.y = station.y;
+                obj.angle = 0;
+                obj.holderType = 'station';
+                obj.holderLabel = `สถานี ${station.code}`;
+              }
             }
           }
         }
@@ -764,5 +999,6 @@ export function evaluateSandbox(
     objects,
     kitting: kittingState,
     activeConvoy,
+    activeAssetCheck,
   };
 }
